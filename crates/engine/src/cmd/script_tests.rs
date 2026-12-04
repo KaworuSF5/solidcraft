@@ -3,9 +3,40 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
+
+#[test]
+fn secondary_alignment_script_replays_persistent_axis_and_planar_references() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 30)] {
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        run(&mut s, "component.create", json!({"name":name}));
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"corner":[x,0,0]}));
+    }
+    run(&mut s, "component.activate", json!({"component":"A"}));
+    let axis = run(&mut s, "construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[20,0,0]},"name":"Clocking"}))["feature"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type":"rigid","name":"Aligned","angle":0,
+        "a":{"occurrence":"A:1","face":[10,10,10]},"b":{"occurrence":"B:1","face":[40,10,0]},
+        "a_alignment":{"reference":{"type":"construction","feature":axis},"reverse":true}}),
+    );
+    let t = replay(&script(&mut s));
+    assert_eq!(t.doc.assembly.joints[0].a.snap, s.doc.assembly.joints[0].a.snap);
+    let st = s.model.state();
+    let a = s.doc.find_component("A").unwrap();
+    let face = solidcraft_doc::joints::face_name_at(&s.doc, &st, a, solidcore_record::Vec3::new(20.0, 10.0, 5.0), false).unwrap();
+    run(&mut s, "joint.edit", json!({"joint":"Aligned","a_alignment":{"face":face,"reverse":true}}));
+    let t = replay(&script(&mut s));
+    assert_eq!(t.doc.assembly.joints[0].a.snap, s.doc.assembly.joints[0].a.snap);
+}
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
@@ -400,6 +431,34 @@ fn timeline_add_accepts_inspect_result_and_type_names() {
     assert!(added_by_type_name["error"].is_null(), "{added_by_type_name}");
 }
 
+/// #24962: a Form keeps its cage in its own field `definition`, the key `timeline.inspect` nests
+/// a feature's fields under. The Form's script step and its `timeline.inspect` result both add it.
+#[test]
+fn a_form_replays_from_its_script_and_its_inspect_result() {
+    let mut s = Session::default();
+    run(&mut s, "form.prototype.create", json!({"primitive": "box", "dimensions": [40, 40, 40], "segments": [1, 1, 1]}));
+    run(&mut s, "form.prototype.commit", json!({"tolerance": 0.02}));
+    assert!(volume(&mut s) > 0.0, "the Form makes a body");
+    let sc = script(&mut s);
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+
+    // A Form step without its cage is still refused, and adds nothing.
+    let step = sc["commands"].as_array().unwrap().iter().find(|c| c["command"] == "timeline.add").unwrap();
+    let mut broken = step["params"]["feature"].clone();
+    broken["definition"] = json!({});
+    let mut v = Session::default();
+    assert!(v.execute("timeline.add", &json!({"feature": broken})).is_err());
+    assert!(v.doc.features.is_empty());
+
+    let name = s.doc.features[0].name.clone();
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": name}));
+    let mut u = Session::default();
+    let added = run(&mut u, "timeline.add", json!({"feature": inspected}));
+    assert!(added["error"].is_null(), "{added}");
+    same(&mut s, &mut u);
+}
+
 #[test]
 fn the_script_is_written_to_a_file_that_replays() {
     let mut s = Session::default();
@@ -712,6 +771,11 @@ fn a_standard_part_replays_with_its_seat_joint() {
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": [10, 10, 5]}));
     run(&mut s, "component.metadata.set", json!({"component": "SHCS M6x20", "description": "cover screw"}));
+    // A user parameter may refer to the names the part's builder gives its
+    // inputs; they come back with the part.
+    let comp = s.doc.components.iter().find(|c| c.name.starts_with("SHCS")).unwrap().id;
+    let input = s.doc.features.iter().find(|f| f.component == comp && !f.param_names.is_empty()).unwrap().param_names[0].clone();
+    run(&mut s, "parameters.add", json!({"name": "grip", "expression": format!("{input} * 2")}));
 
     let script = script(&mut s);
     let steps = commands(&script);
@@ -724,6 +788,25 @@ fn a_standard_part_replays_with_its_seat_joint() {
     assert!(insert["params"].get("at").is_none(), "the seat joint travels through the joint pass, not as picks: {insert}");
     let mut t = replay(&script);
     same(&mut s, &mut t);
+}
+
+#[test]
+fn a_component_name_split_replays_with_its_authored_properties() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "C2600101::Housing", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 4}));
+    run(
+        &mut s,
+        "component.metadata.set",
+        json!({
+            "component": "C2600101::Housing",
+            "properties": {"Num": "manual"},
+            "name_split": {"separator": "::", "left_property": "Num", "right_property": "Name"}
+        }),
+    );
+    let script = script(&mut s);
+    let mut back = replay(&script);
+    same(&mut s, &mut back);
 }
 
 /// A standard part whose builder output someone changed is refused with its
@@ -782,6 +865,56 @@ fn a_linked_design_replays_and_copies() {
     assert!(steps.contains(&"occurrence.copy"), "{steps:?}");
     let mut t = replay(&r["script"]);
     same(&mut s, &mut t);
+
+    // A suppressed Import feature is refused: the constructor would bring back
+    // the linked geometry the design keeps out.
+    run(&mut s, "timeline.suppress", json!({"feature": "Cube", "suppressed": true}));
+    let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("suppressed"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A features-only design with a reordered timeline keeps exporting: the
+/// script replays the features in timeline order with their stored ids.
+#[test]
+fn a_reordered_features_only_timeline_still_exports() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "name": "First", "body_name": "Box"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "name": "Second", "body_name": "Cube"}));
+    run(&mut s, "timeline.reorder", json!({"feature": "Second", "position": 0}));
+    let script = script(&mut s);
+    let mut t = replay(&script);
+    same(&mut s, &mut t);
+}
+
+/// A linked file is named as the replay resolves it: a design saved beside its
+/// part keeps the path relative to its own folder, and the script writes the
+/// file's place so a replay from another folder reads the same file.
+#[test]
+fn a_linked_design_names_its_file_by_its_place() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-link-place-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("part.solidcraft");
+    let mut u = Session::default();
+    run(&mut u, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut u, "file.save", json!({"path": source.to_string_lossy()}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": source.to_string_lossy(), "name": "Cube"}));
+    run(&mut s, "file.save", json!({"path": dir.join("assembly.solidcraft").to_string_lossy()}));
+    // The saved file keeps the link relative to its own folder; the design in
+    // memory keeps the file's place. A link read as the file keeps it would
+    // resolve against wherever the replay runs.
+    s.doc_mut().links.values_mut().next().unwrap().path = "part.solidcraft".to_string();
+
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    let insert = r["script"]["commands"].as_array().unwrap().iter().find(|c| c["command"] == "component.insert_design").unwrap();
+    let named = insert["params"]["path"].as_str().unwrap().to_string();
+    assert!(std::path::Path::new(&named).is_absolute(), "the script names the file by its place: {named}");
+
+    let t = replay(&r["script"]);
+    assert_eq!(t.doc.links.values().next().unwrap().path, named);
+    assert_eq!(std::fs::read(&named).unwrap(), std::fs::read(&source).unwrap(), "the replay reads the file the design named");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -943,4 +1076,22 @@ fn renamed_occurrences_refuse_and_odd_identification_colours_are_listed() {
     run(&mut s, "component.cycle_color", json!({"component": "Cap"}));
     let r = run(&mut s, "timeline.export_script", json!({}));
     assert!(r["omitted"].to_string().contains("identification colour"), "{r}");
+}
+
+#[test]
+fn explicit_body_requests_and_unnamed_pins_survive_script_replay() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"name": "First", "body_name": "Nut", "length": 10, "width": 10, "height": 10, "operation": "new"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"name": "Second", "body_name": "Nut", "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}),
+    );
+    run(&mut s, "solid.box", json!({"name": "Unnamed", "corner": [40, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}));
+    assert_eq!(s.doc.find_feature("Second").unwrap().requested_body_names, vec!["Nut"]);
+    assert!(s.doc.find_feature("Unnamed").unwrap().requested_body_names.is_empty());
+    let exported = run(&mut s, "timeline.export_script", json!({}));
+    let mut t = replay(&exported["script"]);
+    assert_eq!(s.doc.features, t.doc.features);
+    same(&mut s, &mut t);
 }
